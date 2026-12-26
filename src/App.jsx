@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { BrowserProvider, Contract, ContractFactory, formatEther, getAddress, parseEther } from 'ethers';
 import artifact from './contract-artifact.json';
 
@@ -168,3 +168,4 @@ export default function App() {
     <footer><span>DISPERSE <b>·</b> EVM GAS DISTRIBUTOR</span><span>Runs from your wallet. No keys stored.</span></footer>
   </main>;
 }
+
