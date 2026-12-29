@@ -1,4 +1,4 @@
-export type DisperseRecord = { id: string; chainId: number; from: string; hash?: string; nonce?: number; status: 'preparing' | 'pending' | 'confirmed' | 'failed' | 'unknown'; recipients: string[]; createdAt: number };
+export type DisperseRecord = { id: string; chainId: number; from: string; hash?: string; nonce?: number; kind?: 'disperse' | 'retrieve'; status: 'preparing' | 'pending' | 'confirmed' | 'failed' | 'unknown'; recipients: string[]; createdAt: number };
 export const HISTORY_KEY = 'fieldkey.disperse-history.v1';
 
 export function readHistory(storage: Pick<Storage, 'getItem'>): DisperseRecord[] {
