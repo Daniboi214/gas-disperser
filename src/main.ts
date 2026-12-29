@@ -1,6 +1,6 @@
 import { formatEther, parseEther, type Address } from 'viem';
 import { createReadClient, getRpcChainId } from './chain/readOnly';
-import { MULTICALL3_ADDRESS, multicallIdentityAbi, calculateAmounts, encodeBatch, enforceLimits, selectRange, splitBatches, type Transfer } from './operations/disperse';
+import { MULTICALL3_ADDRESS, multicallIdentityAbi, isSupportedMulticallChain, isVerifiedMulticallCode, calculateAmounts, encodeBatch, enforceLimits, selectRange, splitBatches, type Transfer } from './operations/disperse';
 import { estimateBatchFee } from './operations/fees';
 import { createLocalSigner } from './operations/signing';
 import { sendPreparedTransaction } from './operations/sending';
@@ -370,13 +370,13 @@ function renderDashboard(): void {
 }
 
 let showAddChain = false;
-const OFFICIAL_MULTICALL_CHAIN_IDS = new Set([1, 11155111, 57073, 763373]);
 
 function renderDispersePreview(chain: ChainConfig): string {
   if (!dispersePreview) return '';
   const preview = dispersePreview;
+  const arbL1Included = preview.feesByBatch.some(item => item.l1IncludedInGasEstimate);
   const confirmButton = `<div class="confirm-box"><p>Type <strong>SEND</strong> to confirm these ${preview.transfers.length} transfers. Every batch sends from the master wallet.</p><input id="disperse-confirm-text" autocomplete="off" aria-label="Type SEND to confirm" placeholder="Type SEND"><button class="button primary" id="confirm-disperse">Confirm and send</button></div>`;
-  return `<div class="disperse-preview"><h3>Review before sending</h3><dl><div><dt>Chain</dt><dd>${escapeHtml(chain.name)} (${chain.id})</dd></div><div><dt>Wallet count</dt><dd>${preview.transfers.length} · ${preview.batches.length} batch(es)</dd></div><div><dt>Total amount</dt><dd>${escapeHtml(formatEther(preview.total))} ${escapeHtml(chain.symbol)}</dd></div><div><dt>Estimated total fee</dt><dd>${escapeHtml(formatEther(preview.fees))} ${escapeHtml(chain.symbol)}</dd></div><div><dt>Estimated master balance after</dt><dd>${escapeHtml(formatEther(preview.masterAfter))} ${escapeHtml(chain.symbol)}</dd></div></dl>${preview.feesByBatch.some(item => item.l1Fee > 0n) ? `<p class="microcopy">Includes estimated L2 data fee: ${escapeHtml(formatEther(preview.feesByBatch.reduce((sum, item) => sum + item.l1Fee, 0n)))} ${escapeHtml(chain.symbol)} (with 25% headroom).</p>` : ''}${confirmButton}</div>`;
+  return `<div class="disperse-preview"><h3>Review before sending</h3><dl><div><dt>Chain</dt><dd>${escapeHtml(chain.name)} (${chain.id})</dd></div><div><dt>Wallet count</dt><dd>${preview.transfers.length} · ${preview.batches.length} batch(es)</dd></div><div><dt>Total amount</dt><dd>${escapeHtml(formatEther(preview.total))} ${escapeHtml(chain.symbol)}</dd></div><div><dt>Estimated total fee</dt><dd>${escapeHtml(formatEther(preview.fees))} ${escapeHtml(chain.symbol)}</dd></div><div><dt>Estimated master balance after</dt><dd>${escapeHtml(formatEther(preview.masterAfter))} ${escapeHtml(chain.symbol)}</dd></div></dl>${arbL1Included ? '<p class="microcopy">Arbitrum estimate includes L2 execution and L1 data fee; no separate L1 fee is added.</p>' : preview.feesByBatch.some(item => item.l1Fee > 0n) ? `<p class="microcopy">Includes estimated L2 data fee: ${escapeHtml(formatEther(preview.feesByBatch.reduce((sum, item) => sum + item.l1Fee, 0n)))} ${escapeHtml(chain.symbol)} (with 25% headroom).</p>` : ''}${confirmButton}</div>`;
 }
 
 function renderDisperseHistory(chain: ChainConfig): string {
@@ -395,10 +395,11 @@ async function prepareDisperse(): Promise<void> {
   const end = Number(app!.querySelector<HTMLInputElement>('#disperse-end')?.value);
   const topUp = app!.querySelector<HTMLInputElement>('#disperse-topup')?.checked ?? false;
   try {
-    if (!OFFICIAL_MULTICALL_CHAIN_IDS.has(chain.id)) throw new Error('The official Multicall3 deployment and fee model are not verified for this chain. Sending is blocked.');
+    if (!isSupportedMulticallChain(chain.id)) throw new Error('The official Multicall3 deployment and fee model are not verified for this chain. Sending is blocked.');
     if (await getRpcChainId(chain.rpcUrl) !== chain.id) throw new Error('The selected RPC reports a different chain ID. Sending is blocked.');
     const code = await createReadClient(chain.rpcUrl).getBytecode({ address: MULTICALL3_ADDRESS });
     if (!code || code === '0x') throw new Error('Multicall3 bytecode is missing on this chain. Sending is blocked.');
+    if (!isVerifiedMulticallCode(code)) throw new Error('Multicall3 runtime code does not match the verified Sepolia deployment. Sending is blocked.');
     const deployedChainId = await createReadClient(chain.rpcUrl).readContract({ address: MULTICALL3_ADDRESS, abi: multicallIdentityAbi, functionName: 'getChainId' });
     if (Number(deployedChainId) !== chain.id) throw new Error('The contract at the canonical Multicall3 address reports a different chain ID. Sending is blocked.');
     const selected = selectRange(walletRows.slice(1), start, end);

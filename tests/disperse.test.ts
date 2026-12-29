@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { calculateAmounts, enforceLimits, selectRange, splitBatches } from '../src/operations/disperse';
+import { calculateAmounts, enforceLimits, isSupportedMulticallChain, isVerifiedMulticallCode, selectRange, splitBatches } from '../src/operations/disperse';
+import { keccak256 } from 'viem';
+import { estimatedTotalFee } from '../src/operations/fees';
 import { hasUnresolvedSend, HISTORY_KEY, readHistory, writeRecord } from '../src/operations/history';
 
 describe('disperse amounts and limits', () => {
@@ -15,6 +17,22 @@ describe('disperse amounts and limits', () => {
     expect(() => enforceLimits(8n, 2n, 10n, 3n)).not.toThrow();
     expect(() => enforceLimits(11n, 2n, 10n, 3n)).toThrow(/Total transfer/);
     expect(() => enforceLimits(8n, 4n, 10n, 3n)).toThrow(/fees/);
+  });
+});
+
+describe('verified deployments and Arbitrum fees', () => {
+  it('enables only verified chain IDs and rejects mismatched runtime bytecode', () => {
+    expect(isSupportedMulticallChain(46630)).toBe(true);
+    expect(isSupportedMulticallChain(4663)).toBe(true);
+    expect(isSupportedMulticallChain(999999)).toBe(false);
+    const fixture = '0x6001600055' as const;
+    expect(isVerifiedMulticallCode(fixture, keccak256(fixture))).toBe(true);
+    expect(isVerifiedMulticallCode(fixture)).toBe(false);
+  });
+  it('does not add an L1 fee twice for Robinhood Arbitrum estimates', () => {
+    expect(estimatedTotalFee(46630, 100n, 70n)).toEqual({ totalFee: 100n, l1IncludedInGasEstimate: true });
+    expect(estimatedTotalFee(4663, 100n, 70n)).toEqual({ totalFee: 100n, l1IncludedInGasEstimate: true });
+    expect(estimatedTotalFee(763373, 100n, 70n)).toEqual({ totalFee: 170n, l1IncludedInGasEstimate: false });
   });
 });
 
