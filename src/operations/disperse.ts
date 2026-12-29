@@ -1,7 +1,11 @@
-import { encodeFunctionData, type Address, type Hex } from 'viem';
+import { encodeFunctionData, keccak256, type Address, type Hex } from 'viem';
 
 export const MULTICALL3_ADDRESS = '0xcA11bde05977b3631167028862bE2a173976CA11' as const;
 export const multicallIdentityAbi = [{ type: 'function', name: 'getChainId', stateMutability: 'view', inputs: [], outputs: [{ type: 'uint256' }] }] as const;
+export const VERIFIED_MULTICALL_RUNTIME_HASH = '0xd5c15df687b16f2ff992fc8d767b4216323184a2bbc6ee2f9c398c318e770891';
+const verifiedChainIds = new Set([1, 11155111, 57073, 763373, 4663, 46630]);
+export function isVerifiedMulticallCode(code: Hex | undefined, expectedHash: Hex = VERIFIED_MULTICALL_RUNTIME_HASH): boolean { return Boolean(code && code !== '0x' && keccak256(code) === expectedHash); }
+export function isSupportedMulticallChain(chainId: number): boolean { return verifiedChainIds.has(chainId); }
 const aggregate3ValueAbi = [{
   type: 'function', name: 'aggregate3Value', stateMutability: 'payable',
   inputs: [{ name: 'calls', type: 'tuple[]', components: [
