@@ -1,5 +1,10 @@
-import { formatEther, type Address } from 'viem';
+import { formatEther, parseEther, type Address } from 'viem';
 import { createReadClient, getRpcChainId } from './chain/readOnly';
+import { MULTICALL3_ADDRESS, multicallIdentityAbi, calculateAmounts, encodeBatch, enforceLimits, selectRange, splitBatches, type Transfer } from './operations/disperse';
+import { estimateBatchFee } from './operations/fees';
+import { createLocalSigner } from './operations/signing';
+import { sendPreparedTransaction } from './operations/sending';
+import { hasUnresolvedSend, readHistory, writeRecord, type DisperseRecord } from './operations/history';
 import { english, generateMnemonic } from 'viem/accounts';
 import { decryptSeedPhrase, encryptSeedPhrase, parseEncryptedVault, VAULT_STORAGE_KEY } from './lib/vault';
 import { deriveWalletAddresses, isValidMnemonic, MAX_SUBWALLETS, normalizeMnemonic, type WalletAddress } from './wallet/derivation';
@@ -13,6 +18,9 @@ const PRESETS: ChainConfig[] = [
   { id: 1, name: 'Ethereum', rpcUrl: 'https://ethereum-rpc.publicnode.com', symbol: 'ETH', explorerUrl: 'https://etherscan.io', preset: true },
   { id: 4663, name: 'Robinhood Chain', rpcUrl: 'https://rpc.mainnet.chain.robinhood.com/', symbol: 'ETH', explorerUrl: 'https://robinhoodchain.blockscout.com', preset: true },
   { id: 57073, name: 'Ink', rpcUrl: 'https://rpc-gel.inkonchain.com', symbol: 'ETH', explorerUrl: 'https://explorer.inkonchain.com', preset: true },
+  { id: 11155111, name: 'Ethereum Sepolia', rpcUrl: 'https://ethereum-sepolia-rpc.publicnode.com', symbol: 'ETH', explorerUrl: 'https://sepolia.etherscan.io', preset: true },
+  { id: 763373, name: 'Ink Sepolia', rpcUrl: 'https://rpc-gel-sepolia.inkonchain.com', symbol: 'ETH', explorerUrl: 'https://explorer-sepolia.inkonchain.com', preset: true },
+  { id: 46630, name: 'Robinhood Chain Testnet', rpcUrl: 'https://rpc.testnet.chain.robinhood.com', symbol: 'ETH', explorerUrl: 'https://explorer.testnet.chain.robinhood.com', preset: true },
 ];
 const CHAINS_KEY = 'fieldkey.chains.v1';
 const COUNT_KEY = 'fieldkey.subwallet-count.v1';
@@ -35,6 +43,8 @@ let busy = false;
 let statusText = '';
 let statusKind: 'info' | 'error' = 'info';
 let idleTimer = 0;
+let dispersePreview: { transfers: Transfer[]; batches: ReturnType<typeof encodeBatch>[]; total: bigint; fees: bigint; masterAfter: bigint; feesByBatch: Awaited<ReturnType<typeof estimateBatchFee>>[] } | null = null;
+let disperseBusy = false;
 
 function storageGet(key: string): string | null {
   try { return localStorage.getItem(key); } catch { return null; }
@@ -295,6 +305,19 @@ function renderDashboard(): void {
       <section class="wallet-list card"><div class="list-heading"><div><span class="eyebrow">DERIVATION PATH</span><code>m/44'/60'/0'/0/i</code></div><span class="result-count">${walletRows.length} addresses</span></div>
         <div class="wallet-rows">${rowsHtml}</div>
       </section>
+      <section class="disperse card">
+        <p class="eyebrow">STAGE 2 · NATIVE GAS DISPERSER</p><h2>Fund sub-wallets</h2>
+        <p class="microcopy">Master wallet (index 0) sends native currency through the verified Multicall3 contract. Each batch is simulated before any send.</p>
+        <form id="disperse-form" class="disperse-form">
+          <div class="form-grid"><label>First sub-wallet<input id="disperse-start" type="number" min="1" max="${subwalletCount}" value="1" required></label><label>Last sub-wallet<input id="disperse-end" type="number" min="1" max="${subwalletCount}" value="${subwalletCount}" required></label></div>
+          <label>Amount per wallet (${escapeHtml(chain.symbol)})<input id="disperse-amount" inputmode="decimal" placeholder="0.001" required></label>
+          <label class="check-row"><input id="disperse-topup" type="checkbox"><span>Only top up wallets to this target balance</span></label>
+          <div class="form-grid"><label>Maximum total spend (${escapeHtml(chain.symbol)})<input id="disperse-max-total" inputmode="decimal" value="0.05" required></label><label>Maximum fee (${escapeHtml(chain.symbol)})<input id="disperse-max-fee" inputmode="decimal" value="0.005" required></label></div>
+          <button class="button primary" type="submit" ${disperseBusy ? 'disabled' : ''}>${disperseBusy ? 'Preparing preview…' : 'Preview disperse'}</button>
+        </form>
+        ${renderDispersePreview(chain)}
+        ${renderDisperseHistory(chain)}
+      </section>
       <section class="add-chain card"><button class="add-chain-toggle" id="toggle-chain">${showAddChain ? '− Hide add-chain form' : '+ Add chain'}</button>
         ${showAddChain ? `<form id="add-chain-form" class="chain-form">
           <div class="form-field"><label for="new-chain-name">Name</label><input id="new-chain-name" required maxlength="40" placeholder="My EVM chain" /></div>
@@ -336,6 +359,8 @@ function renderDashboard(): void {
     armIdleTimer();
   });
   app!.querySelector('#refresh-balances')?.addEventListener('click', () => { void loadBalances(); });
+  app!.querySelector<HTMLFormElement>('#disperse-form')?.addEventListener('submit', event => { event.preventDefault(); void prepareDisperse(); });
+  app!.querySelector<HTMLButtonElement>('#confirm-disperse')?.addEventListener('click', () => { void confirmDisperse(); });
   app!.querySelector('#toggle-chain')?.addEventListener('click', () => { showAddChain = !showAddChain; render(); });
   app!.querySelector<HTMLFormElement>('#add-chain-form')?.addEventListener('submit', event => { event.preventDefault(); void addChain(); });
   app!.querySelectorAll<HTMLButtonElement>('[data-copy]').forEach(button => button.addEventListener('click', async () => {
@@ -345,6 +370,115 @@ function renderDashboard(): void {
 }
 
 let showAddChain = false;
+const OFFICIAL_MULTICALL_CHAIN_IDS = new Set([1, 11155111, 57073, 763373]);
+
+function renderDispersePreview(chain: ChainConfig): string {
+  if (!dispersePreview) return '';
+  const preview = dispersePreview;
+  const confirmButton = `<div class="confirm-box"><p>Type <strong>SEND</strong> to confirm these ${preview.transfers.length} transfers. Every batch sends from the master wallet.</p><input id="disperse-confirm-text" autocomplete="off" aria-label="Type SEND to confirm" placeholder="Type SEND"><button class="button primary" id="confirm-disperse">Confirm and send</button></div>`;
+  return `<div class="disperse-preview"><h3>Review before sending</h3><dl><div><dt>Chain</dt><dd>${escapeHtml(chain.name)} (${chain.id})</dd></div><div><dt>Wallet count</dt><dd>${preview.transfers.length} · ${preview.batches.length} batch(es)</dd></div><div><dt>Total amount</dt><dd>${escapeHtml(formatEther(preview.total))} ${escapeHtml(chain.symbol)}</dd></div><div><dt>Estimated total fee</dt><dd>${escapeHtml(formatEther(preview.fees))} ${escapeHtml(chain.symbol)}</dd></div><div><dt>Estimated master balance after</dt><dd>${escapeHtml(formatEther(preview.masterAfter))} ${escapeHtml(chain.symbol)}</dd></div></dl>${preview.feesByBatch.some(item => item.l1Fee > 0n) ? `<p class="microcopy">Includes estimated L2 data fee: ${escapeHtml(formatEther(preview.feesByBatch.reduce((sum, item) => sum + item.l1Fee, 0n)))} ${escapeHtml(chain.symbol)} (with 25% headroom).</p>` : ''}${confirmButton}</div>`;
+}
+
+function renderDisperseHistory(chain: ChainConfig): string {
+  const records = readHistory(localStorage).filter(row => row.chainId === chain.id && row.from.toLowerCase() === walletRows[0]?.address.toLowerCase());
+  if (!records.length) return '';
+  return `<div class="disperse-history"><h3>Recent sends</h3>${records.slice(0, 8).map(row => {
+    const link = row.hash && chain.explorerUrl ? `${chain.explorerUrl.replace(/\/$/, '')}/tx/${encodeURIComponent(row.hash)}` : '';
+    return `<p><span class="history-status">${escapeHtml(row.status)}</span>${row.hash ? `<code>${escapeHtml(row.hash.slice(0, 12))}…</code>${link ? `<a href="${escapeHtml(link)}" target="_blank" rel="noreferrer">Explorer ↗</a>` : ''}` : '<span>Transaction status unknown; check the master wallet nonce before retry.</span>'}</p>`;
+  }).join('')}</div>`;
+}
+
+async function prepareDisperse(): Promise<void> {
+  if (disperseBusy || mode !== 'dashboard') return;
+  const chain = activeChain();
+  const start = Number(app!.querySelector<HTMLInputElement>('#disperse-start')?.value);
+  const end = Number(app!.querySelector<HTMLInputElement>('#disperse-end')?.value);
+  const topUp = app!.querySelector<HTMLInputElement>('#disperse-topup')?.checked ?? false;
+  try {
+    if (!OFFICIAL_MULTICALL_CHAIN_IDS.has(chain.id)) throw new Error('The official Multicall3 deployment and fee model are not verified for this chain. Sending is blocked.');
+    if (await getRpcChainId(chain.rpcUrl) !== chain.id) throw new Error('The selected RPC reports a different chain ID. Sending is blocked.');
+    const code = await createReadClient(chain.rpcUrl).getBytecode({ address: MULTICALL3_ADDRESS });
+    if (!code || code === '0x') throw new Error('Multicall3 bytecode is missing on this chain. Sending is blocked.');
+    const deployedChainId = await createReadClient(chain.rpcUrl).readContract({ address: MULTICALL3_ADDRESS, abi: multicallIdentityAbi, functionName: 'getChainId' });
+    if (Number(deployedChainId) !== chain.id) throw new Error('The contract at the canonical Multicall3 address reports a different chain ID. Sending is blocked.');
+    const selected = selectRange(walletRows.slice(1), start, end);
+    const client = createReadClient(chain.rpcUrl);
+    await reconcileHistory(client, chain.id, walletRows[0]!.address);
+    if (hasUnresolvedSend(readHistory(localStorage), chain.id, walletRows[0]!.address, selected.map(row => row.address))) throw new Error('A previous send to one or more selected wallets is still pending or uncertain. Check its explorer status before retrying.');
+    const rawAmount = app!.querySelector<HTMLInputElement>('#disperse-amount')?.value.trim() ?? '';
+    const amount = parseEther(rawAmount);
+    const amounts = calculateAmounts(await Promise.all(selected.map(row => client.getBalance({ address: row.address }))), amount, topUp);
+    const transfers = selected.map((row, index) => ({ address: row.address, value: amounts[index]! })).filter(item => item.value > 0n);
+    if (!transfers.length) throw new Error('All selected wallets already meet the target balance.');
+    const maxTotal = parseEther(app!.querySelector<HTMLInputElement>('#disperse-max-total')?.value.trim() ?? '');
+    const maxFee = parseEther(app!.querySelector<HTMLInputElement>('#disperse-max-fee')?.value.trim() ?? '');
+    const latest = await client.getBlock();
+    const maxGas = (latest.gasLimit * 7n) / 10n;
+    const batches = await splitBatches(transfers, async items => {
+      const encoded = encodeBatch(items);
+      await client.call({ account: walletRows[0]!.address, to: MULTICALL3_ADDRESS, data: encoded.data, value: encoded.value });
+      return (await estimateBatchFee(client, chain.id, walletRows[0]!.address, encoded)).gas;
+    }, maxGas);
+    const encoded = batches.map(encodeBatch);
+    const feeRows = await Promise.all(encoded.map(batch => estimateBatchFee(client, chain.id, walletRows[0]!.address, batch)));
+    const total = transfers.reduce((sum, row) => sum + row.value, 0n);
+    const fees = feeRows.reduce((sum, row) => sum + row.totalFee, 0n);
+    enforceLimits(total, fees, maxTotal, maxFee);
+    const masterBalance = await client.getBalance({ address: walletRows[0]!.address });
+    if (masterBalance < total + fees) throw new Error('Master balance is too low for the transfer amount plus estimated fees.');
+    dispersePreview = { transfers, batches: encoded, total, fees, masterAfter: masterBalance - total - fees, feesByBatch: feeRows };
+    setStatus(`Preview ready. ${transfers.length} wallet(s) across ${encoded.length} batch(es) passed simulation.`);
+  } catch (error) { dispersePreview = null; setStatus(messageFor(error), 'error'); }
+  render();
+}
+
+async function reconcileHistory(client: ReturnType<typeof createReadClient>, chainId: number, from: string): Promise<void> {
+  for (const row of readHistory(localStorage).filter(item => item.chainId === chainId && item.from.toLowerCase() === from.toLowerCase() && item.status === 'pending' && item.hash)) {
+    try {
+      const receipt = await client.getTransactionReceipt({ hash: row.hash as `0x${string}` });
+      writeRecord(localStorage, { ...row, status: receipt.status === 'success' ? 'confirmed' : 'failed' });
+    } catch { /* Still pending, or the RPC cannot yet find it. Keep the retry lock. */ }
+  }
+}
+
+async function confirmDisperse(): Promise<void> {
+  if (!dispersePreview || disperseBusy || app!.querySelector<HTMLInputElement>('#disperse-confirm-text')?.value.trim() !== 'SEND') return setStatus('Type SEND exactly to confirm the transfer.', 'error');
+  const chain = activeChain();
+  const preview = dispersePreview;
+  const client = createReadClient(chain.rpcUrl);
+  const from = walletRows[0]!.address;
+  if (hasUnresolvedSend(readHistory(localStorage), chain.id, from, preview.transfers.map(row => row.address))) return setStatus('A matching send is already pending or uncertain.', 'error');
+  if (!storageGet(VAULT_STORAGE_KEY)) return setStatus('Wallet is locked. Unlock and prepare a new preview.', 'error');
+  disperseBusy = true; render();
+  let phrase = '';
+  try { phrase = phraseFromMemory(); }
+  catch { disperseBusy = false; render(); return setStatus('Wallet is locked. Unlock and prepare a new preview.', 'error'); }
+  try {
+    const signer = createLocalSigner(phrase, chain.id, chain.rpcUrl);
+    if (signer.address.toLowerCase() !== from.toLowerCase()) throw new Error('Derived master address does not match the displayed master wallet.');
+    for (let index = 0; index < preview.batches.length; index++) {
+      const batch = preview.batches[index]!;
+      const fee = preview.feesByBatch[index]!;
+      const id = `${chain.id}-${Date.now()}-${index}-${crypto.randomUUID()}`;
+      const record: DisperseRecord = { id, chainId: chain.id, from, status: 'preparing', recipients: batch.transfers.map(row => row.address.toLowerCase()), createdAt: Date.now() };
+      writeRecord(localStorage, record);
+      try {
+        await client.call({ account: from, to: MULTICALL3_ADDRESS, data: batch.data, value: batch.value });
+        const nonce = await client.getTransactionCount({ address: from, blockTag: 'pending' });
+        const hash = await sendPreparedTransaction(signer, { to: MULTICALL3_ADDRESS, data: batch.data, value: batch.value, gas: fee.gas, maxFeePerGas: fee.maxFeePerGas, maxPriorityFeePerGas: fee.priorityFee, nonce });
+        writeRecord(localStorage, { ...record, hash, nonce, status: 'pending' });
+        setStatus(`Batch ${index + 1}/${preview.batches.length} submitted: ${hash}`);
+        render();
+      } catch (error) {
+        writeRecord(localStorage, { ...record, status: 'unknown' });
+        throw new Error(`Batch ${index + 1} failed or its submission status is uncertain. Later batches were stopped. ${messageFor(error)}`);
+      }
+    }
+    dispersePreview = null;
+    setStatus('All batches were submitted. Pending transaction hashes are saved on this device.');
+  } catch (error) { setStatus(messageFor(error), 'error'); }
+  finally { phrase = ''; disperseBusy = false; render(); }
+}
 
 function isRateLimited(error: unknown): boolean {
   let current: unknown = error;

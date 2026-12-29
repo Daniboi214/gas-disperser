@@ -2,7 +2,9 @@
 
 A static, mobile-first Vite + TypeScript + viem app. It creates or imports an English BIP-39 phrase, encrypts it in the browser, derives `m/44'/60'/0'/0/i` addresses (index 0 is the master; 1 through 200 are sub-wallets), and reads native balances from an RPC.
 
-Stage 1 is read-only after wallet setup. It contains no signing, sending, dispersing, minting, or sweeping feature. Signing and sending have separate interface-only modules for later stages.
+Stage 2 adds native gas dispersal from the master wallet through Multicall3 aggregate3Value. Minting and sweeping are not included.
+
+The app checks RPC chain ID, non-empty bytecode at the canonical Multicall3 address, and the contract getChainId() value before previewing. Each candidate batch is simulated and gas-estimated before sending. OP Stack fee estimates call the GasPriceOracle predeploy and add 25% headroom for signature-size variation. Total and fee caps are checked before the typed SEND confirmation. Transaction hashes and recipients are stored locally to block overlapping retries while pending or uncertain. Sending is sequential; if a batch fails, later batches stop, while earlier batches may already have succeeded.
 
 ## Local behavior and security
 
@@ -20,6 +22,12 @@ Stage 1 is read-only after wallet setup. It contains no signing, sending, disper
 - Ink — chain ID `57073`, native symbol `ETH`, RPC `https://rpc-gel.inkonchain.com`, explorer `https://explorer.inkonchain.com`.
 
 Robinhood settings are from its [network connection docs](https://docs.robinhood.com/chain/connecting/); Ink settings are from its [network information docs](https://docs.inkonchain.com/general/network-information); Ethereum's RPC is from [PublicNode's Ethereum endpoint docs](https://ethereum.publicnode.com/). I also queried each RPC's `eth_chainId`; all three returned the expected ID. Public endpoints may rate-limit requests. Balance refresh uses small batches and exponential retries.
+
+Stage 2 testnet presets: Ethereum Sepolia (11155111), RPC https://ethereum-sepolia-rpc.publicnode.com; Ink Sepolia (763373), RPC https://rpc-gel-sepolia.inkonchain.com; Robinhood Chain Testnet (46630), RPC https://rpc.testnet.chain.robinhood.com. The canonical Multicall3 registry lists Sepolia and Ink, but not Robinhood Chain; Robinhood testnet remains read-only and sending is blocked.
+
+Network values are from [Robinhood docs](https://docs.robinhood.com/chain/connecting/), [Ink docs](https://docs.inkonchain.com/general/network-information), the [Ethereum Sepolia client registry](https://github.com/eth-clients/sepolia), and [PublicNode](https://ethereum.publicnode.com/). Deployment entries come from the [official Multicall3 registry](https://github.com/mds1/multicall3/blob/main/deployments.json). L2 fee estimation follows the [Optimism Gas Price Oracle reference](https://docs.optimism.io/app-developers/tools-sdks/data/oracles).
+
+Live read-only testnet RPC verification and transaction submission could not be completed in the implementation environment. No testnet transaction was sent. The app performs chain ID, contract bytecode, and contract identity checks before a preview; confirm them there and start with a small test amount.
 
 ## Development
 
