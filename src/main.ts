@@ -1,0 +1,458 @@
+import { formatEther, type Address } from 'viem';
+import { createReadClient, getRpcChainId } from './chain/readOnly';
+import { english, generateMnemonic } from 'viem/accounts';
+import { decryptSeedPhrase, encryptSeedPhrase, parseEncryptedVault, VAULT_STORAGE_KEY } from './lib/vault';
+import { deriveWalletAddresses, isValidMnemonic, MAX_SUBWALLETS, normalizeMnemonic, type WalletAddress } from './wallet/derivation';
+import './style.css';
+
+type ChainConfig = { id: number; name: string; rpcUrl: string; symbol: string; explorerUrl: string; preset?: boolean };
+type BalanceRow = { value?: bigint; error?: 'rate-limit' | 'rpc'; loading?: boolean };
+type Mode = 'welcome' | 'setup' | 'unlock' | 'dashboard';
+
+const PRESETS: ChainConfig[] = [
+  { id: 1, name: 'Ethereum', rpcUrl: 'https://ethereum-rpc.publicnode.com', symbol: 'ETH', explorerUrl: 'https://etherscan.io', preset: true },
+  { id: 4663, name: 'Robinhood Chain', rpcUrl: 'https://rpc.mainnet.chain.robinhood.com/', symbol: 'ETH', explorerUrl: 'https://robinhoodchain.blockscout.com', preset: true },
+  { id: 57073, name: 'Ink', rpcUrl: 'https://rpc-gel.inkonchain.com', symbol: 'ETH', explorerUrl: 'https://explorer.inkonchain.com', preset: true },
+];
+const CHAINS_KEY = 'fieldkey.chains.v1';
+const COUNT_KEY = 'fieldkey.subwallet-count.v1';
+const AUTOLOCK_KEY = 'fieldkey.auto-lock-minutes.v1';
+const app = document.querySelector<HTMLDivElement>('#app');
+if (!app) throw new Error('App root is missing.');
+
+let mode: Mode = hasVault() ? 'unlock' : 'welcome';
+let setupKind: 'create' | 'import' = 'create';
+let pendingPhrase = '';
+let unlockedPhraseBytes: Uint8Array | null = null;
+let walletRows: WalletAddress[] = [];
+let subwalletCount = readNumber(COUNT_KEY, 20, 1, MAX_SUBWALLETS);
+let selectedChainId = readNumber('fieldkey.selected-chain.v1', 1, 1, Number.MAX_SAFE_INTEGER);
+let autoLockMinutes = readNumber(AUTOLOCK_KEY, 5, 1, 60);
+let customChains = readCustomChains();
+let balances = new Map<string, BalanceRow>();
+let balanceRequest = 0;
+let busy = false;
+let statusText = '';
+let statusKind: 'info' | 'error' = 'info';
+let idleTimer = 0;
+
+function storageGet(key: string): string | null {
+  try { return localStorage.getItem(key); } catch { return null; }
+}
+function readNumber(key: string, fallback: number, min: number, max: number): number {
+  const value = Number(storageGet(key));
+  return Number.isInteger(value) && value >= min && value <= max ? value : fallback;
+}
+function hasVault(): boolean { return Boolean(storageGet(VAULT_STORAGE_KEY)); }
+function chainList(): ChainConfig[] { return [...PRESETS, ...customChains]; }
+function activeChain(): ChainConfig { return chainList().find(chain => chain.id === selectedChainId) ?? PRESETS[0]!; }
+function escapeHtml(value: string): string {
+  return value.replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]!);
+}
+function setStatus(message: string, kind: 'info' | 'error' = 'info'): void {
+  statusText = message;
+  statusKind = kind;
+  const node = document.querySelector<HTMLElement>('[data-status]');
+  if (node) {
+    node.textContent = message;
+    node.className = `status ${kind}`;
+  }
+}
+function messageFor(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  return 'Something went wrong. Please try again.';
+}
+function wipePhraseBytes(): void {
+  unlockedPhraseBytes?.fill(0);
+  unlockedPhraseBytes = null;
+  walletRows = [];
+  balances.clear();
+  balanceRequest++;
+}
+function phraseFromMemory(): string {
+  if (!unlockedPhraseBytes) throw new Error('Wallet is locked.');
+  return new TextDecoder().decode(unlockedPhraseBytes);
+}
+function refreshDerivedRows(): void {
+  const phrase = phraseFromMemory();
+  walletRows = deriveWalletAddresses(phrase, subwalletCount);
+}
+function lockWallet(): void {
+  if (mode !== 'dashboard') return;
+  window.clearTimeout(idleTimer);
+  wipePhraseBytes();
+  mode = 'unlock';
+  statusText = 'Wallet locked.';
+  statusKind = 'info';
+  render();
+}
+function armIdleTimer(): void {
+  window.clearTimeout(idleTimer);
+  if (mode === 'dashboard') idleTimer = window.setTimeout(lockWallet, autoLockMinutes * 60_000);
+}
+
+function readCustomChains(): ChainConfig[] {
+  try {
+    const value: unknown = JSON.parse(storageGet(CHAINS_KEY) ?? '[]');
+    if (!Array.isArray(value)) return [];
+    return value.filter((item): item is ChainConfig => item && Number.isSafeInteger(item.id) && item.id > 0 &&
+      typeof item.name === 'string' && typeof item.rpcUrl === 'string' && typeof item.symbol === 'string' && typeof item.explorerUrl === 'string' &&
+      item.rpcUrl.startsWith('https://'));
+  } catch { return []; }
+}
+
+function render(): void {
+  document.title = mode === 'dashboard' ? 'Wallets — Fieldkey' : 'Fieldkey — Local wallet vault';
+  if (mode === 'welcome') return renderWelcome();
+  if (mode === 'setup') return renderSetup();
+  if (mode === 'unlock') return renderUnlock();
+  renderDashboard();
+}
+
+function renderWelcome(): void {
+  app!.innerHTML = `
+    <main class="page narrow">
+      <header class="brand"><span class="brand-icon">F</span><span>FIELDKEY</span><span class="local-pill">LOCAL ONLY</span></header>
+      <section class="welcome card">
+        <p class="eyebrow">STAGE 1 · WALLET VAULT</p>
+        <h1>Your keys stay<br><em>on this device.</em></h1>
+        <p class="lede">Create or import an English BIP-39 phrase, encrypt it locally, and view your EVM wallet addresses and balances.</p>
+        <div class="actions vertical">
+          <button class="button primary" data-action="create">Create a new wallet <span>↗</span></button>
+          <button class="button secondary" data-action="import">Import a seed phrase</button>
+        </div>
+        <div class="security-note"><span class="shield">⌑</span><p>No wallet connection, server, analytics, or third-party scripts. The seed is encrypted in this browser.</p></div>
+      </section>
+      <footer>FIELDKEY <span>READ-ONLY WALLET VIEW</span></footer>
+    </main>`;
+  app!.querySelector('[data-action="create"]')?.addEventListener('click', () => { setupKind = 'create'; pendingPhrase = ''; mode = 'setup'; render(); });
+  app!.querySelector('[data-action="import"]')?.addEventListener('click', () => { setupKind = 'import'; pendingPhrase = ''; mode = 'setup'; render(); });
+}
+
+function renderSetup(): void {
+  const phraseSection = pendingPhrase
+    ? `<div class="phrase-grid">${pendingPhrase.split(' ').map((word, index) => `<div class="phrase-word"><small>${index + 1}</small><span>${escapeHtml(word)}</span></div>`).join('')}</div>
+       <label class="check-row"><input type="checkbox" id="phrase-saved" /> <span>I wrote this phrase down somewhere private and offline.</span></label>`
+    : setupKind === 'create'
+      ? `<div class="empty-phrase"><span class="spark">✳</span><p>Generate a fresh 24-word phrase with your device’s secure random number generator.</p><button class="button primary" id="generate-phrase">Generate phrase</button></div>`
+      : `<label for="import-phrase">Seed phrase</label><textarea id="import-phrase" rows="4" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Enter your 12, 15, 18, 21, or 24 words"></textarea><button class="button secondary full" id="validate-phrase">Validate phrase</button>`;
+  app!.innerHTML = `
+    <main class="page narrow">
+      <header class="brand"><span class="brand-icon">F</span><span>FIELDKEY</span><span class="local-pill">LOCAL ONLY</span></header>
+      <section class="card setup-card">
+        <button class="back-link" data-action="back">← Back</button>
+        <p class="eyebrow">${setupKind === 'create' ? 'NEW WALLET' : 'IMPORT WALLET'}</p>
+        <h1>${pendingPhrase ? 'Record your phrase' : setupKind === 'create' ? 'Create wallet' : 'Import phrase'}</h1>
+        <p class="lede">${pendingPhrase ? 'This is the only time the phrase is shown. Store it offline before continuing.' : setupKind === 'create' ? 'Your phrase is generated on this device.' : 'Only English BIP-39 phrases are supported in this stage.'}</p>
+        ${phraseSection}
+        ${pendingPhrase ? `<form id="save-wallet" class="password-form">
+          <label for="new-password">Vault password <span>12+ characters</span></label><input id="new-password" type="password" autocomplete="new-password" minlength="12" required />
+          <label for="confirm-password">Confirm password</label><input id="confirm-password" type="password" autocomplete="new-password" minlength="12" required />
+          <button class="button primary full" type="submit" ${busy ? 'disabled' : ''}>${busy ? 'Encrypting locally…' : 'Encrypt and open wallet'}</button>
+          <p class="microcopy">PBKDF2-HMAC-SHA-256 · 600,000 rounds · AES-256-GCM</p>
+        </form>` : ''}
+        <p class="status ${statusKind}" data-status role="status">${escapeHtml(statusText)}</p>
+      </section>
+      <footer>KEEP YOUR SEED PHRASE PRIVATE <span>NO RECOVERY SERVICE</span></footer>
+    </main>`;
+  app!.querySelector('[data-action="back"]')?.addEventListener('click', () => { pendingPhrase = ''; statusText = ''; mode = 'welcome'; render(); });
+  app!.querySelector<HTMLButtonElement>('#generate-phrase')?.addEventListener('click', () => {
+    pendingPhrase = generateMnemonic(english, 256);
+    statusText = '';
+    render();
+  });
+  app!.querySelector<HTMLButtonElement>('#validate-phrase')?.addEventListener('click', () => {
+    const input = app!.querySelector<HTMLTextAreaElement>('#import-phrase')?.value ?? '';
+    const normalized = normalizeMnemonic(input);
+    if (!isValidMnemonic(normalized)) return setStatus('That phrase is not a valid English BIP-39 phrase.', 'error');
+    pendingPhrase = normalized;
+    statusText = '';
+    render();
+  });
+  app!.querySelector<HTMLFormElement>('#save-wallet')?.addEventListener('submit', event => {
+    event.preventDefault();
+    void saveWallet();
+  });
+}
+
+async function saveWallet(): Promise<void> {
+  if (!pendingPhrase) return;
+  const password = app!.querySelector<HTMLInputElement>('#new-password')?.value ?? '';
+  const confirmation = app!.querySelector<HTMLInputElement>('#confirm-password')?.value ?? '';
+  const acknowledged = app!.querySelector<HTMLInputElement>('#phrase-saved')?.checked ?? false;
+  if (!acknowledged) return setStatus('Write the phrase down offline before saving.', 'error');
+  if (password.length < 12) return setStatus('Use a password with at least 12 characters.', 'error');
+  if (password !== confirmation) return setStatus('The passwords do not match.', 'error');
+  busy = true;
+  render();
+  let phrase = pendingPhrase;
+  try {
+    const encrypted = await encryptSeedPhrase(phrase, password);
+    localStorage.setItem(VAULT_STORAGE_KEY, JSON.stringify(encrypted));
+    unlockedPhraseBytes = new TextEncoder().encode(phrase);
+    phrase = '';
+    pendingPhrase = '';
+    walletRows = deriveWalletAddresses(phraseFromMemory(), subwalletCount);
+    mode = 'dashboard';
+    statusText = 'Wallet encrypted and unlocked on this device.';
+    statusKind = 'info';
+  } catch (error) {
+    statusText = messageFor(error);
+    statusKind = 'error';
+  } finally {
+    phrase = '';
+    busy = false;
+  }
+  render();
+  if (mode === 'dashboard') { armIdleTimer(); void loadBalances(); }
+}
+
+function renderUnlock(): void {
+  app!.innerHTML = `
+    <main class="page narrow">
+      <header class="brand"><span class="brand-icon">F</span><span>FIELDKEY</span><span class="local-pill">LOCAL ONLY</span></header>
+      <section class="card unlock-card">
+        <p class="eyebrow">ENCRYPTED LOCAL VAULT</p>
+        <h1>Unlock your<br><em>wallets.</em></h1>
+        <p class="lede">Enter the password used to encrypt this seed on this device.</p>
+        <form id="unlock-wallet" class="password-form">
+          <label for="unlock-password">Vault password</label><input id="unlock-password" type="password" autocomplete="current-password" required />
+          <button class="button primary full" type="submit" ${busy ? 'disabled' : ''}>${busy ? 'Decrypting locally…' : 'Unlock'}</button>
+        </form>
+        <p class="status ${statusKind}" data-status role="status">${escapeHtml(statusText)}</p>
+        <button class="danger-link" data-action="delete">Delete encrypted wallet from this device</button>
+      </section>
+      <footer>YOUR PASSWORD IS NEVER SENT <span>NO WALLET CONNECTION</span></footer>
+    </main>`;
+  app!.querySelector<HTMLFormElement>('#unlock-wallet')?.addEventListener('submit', event => { event.preventDefault(); void unlockWallet(); });
+  app!.querySelector('[data-action="delete"]')?.addEventListener('click', deleteWallet);
+}
+
+async function unlockWallet(): Promise<void> {
+  const password = app!.querySelector<HTMLInputElement>('#unlock-password')?.value ?? '';
+  const serialized = storageGet(VAULT_STORAGE_KEY);
+  if (!serialized) { mode = 'welcome'; render(); return; }
+  busy = true;
+  render();
+  let phrase = '';
+  try {
+    phrase = await decryptSeedPhrase(parseEncryptedVault(serialized), password);
+    if (!isValidMnemonic(phrase)) throw new Error('The decrypted phrase is not a valid supported BIP-39 phrase.');
+    unlockedPhraseBytes = new TextEncoder().encode(phrase);
+    walletRows = deriveWalletAddresses(phrase, subwalletCount);
+    mode = 'dashboard';
+    statusText = '';
+    statusKind = 'info';
+  } catch (error) {
+    statusText = messageFor(error);
+    statusKind = 'error';
+  } finally {
+    phrase = '';
+    busy = false;
+  }
+  render();
+  if (mode === 'dashboard') { armIdleTimer(); void loadBalances(); }
+}
+
+function deleteWallet(): void {
+  if (!window.confirm('Delete the encrypted seed phrase from this device? This cannot be undone here. Make sure you have your offline backup.')) return;
+  wipePhraseBytes();
+  pendingPhrase = '';
+  try { localStorage.removeItem(VAULT_STORAGE_KEY); } catch { /* Storage may already be unavailable. */ }
+  mode = 'welcome';
+  statusText = '';
+  render();
+}
+
+function renderDashboard(): void {
+  const chain = activeChain();
+  const optionHtml = chainList().map(item => `<option value="${item.id}" ${item.id === chain.id ? 'selected' : ''}>${escapeHtml(item.name)} · ${item.id}</option>`).join('');
+  const rowsHtml = walletRows.map(wallet => {
+    const key = `${chain.id}:${wallet.address.toLowerCase()}`;
+    const result = balances.get(key);
+    const amount = result?.value !== undefined ? `${escapeHtml(formatEther(result.value))} <small>${escapeHtml(chain.symbol)}</small>`
+      : result?.error === 'rate-limit' ? '<span class="balance-error">Rate limited</span>'
+      : result?.error === 'rpc' ? '<span class="balance-error">RPC unavailable</span>'
+      : result?.loading ? '<span class="skeleton">Loading</span>' : `<span class="muted">— ${escapeHtml(chain.symbol)}</span>`;
+    return `<article class="wallet-row">
+      <div class="wallet-index"><span class="index-number">${String(wallet.index).padStart(3, '0')}</span><span>${wallet.index === 0 ? 'Master wallet' : `Sub-wallet ${wallet.index}`}</span></div>
+      <div class="wallet-address"><code>${escapeHtml(wallet.address)}</code><button class="copy-address" type="button" data-copy="${escapeHtml(wallet.address)}" aria-label="Copy address">Copy</button></div>
+      <div class="wallet-balance">${amount}</div>
+    </article>`;
+  }).join('');
+  const rpcHost = (() => { try { return new URL(chain.rpcUrl).host; } catch { return 'Custom RPC'; } })();
+  const explorerHref = (() => { try { const url = new URL(chain.explorerUrl); return url.protocol === 'https:' ? escapeHtml(url.href) : ''; } catch { return ''; } })();
+  app!.innerHTML = `
+    <main class="page dashboard">
+      <header class="dash-header"><a class="brand" href="#"><span class="brand-icon">F</span><span>FIELDKEY</span><span class="local-pill">LOCAL ONLY</span></a><div class="header-actions"><span class="lock-indicator"><i></i>UNLOCKED</span><button class="button small secondary" data-action="lock">Lock now</button></div></header>
+      <section class="dash-intro"><div><p class="eyebrow">STAGE 1 · READ-ONLY WALLET VAULT</p><h1>Your wallet<br><em>family.</em></h1><p class="lede">Derived locally from the encrypted phrase. Nothing is signed or sent.</p></div><div class="chain-card"><label for="chain-select">NETWORK</label><select id="chain-select">${optionHtml}</select><p>RPC · ${escapeHtml(rpcHost)}</p>${explorerHref ? `<a class="explorer-link" href="${explorerHref}" target="_blank" rel="noreferrer">Open explorer ↗</a>` : ''}</div></section>
+      <section class="controls card">
+        <form id="count-form" class="count-control"><label for="subwallet-count">SUB-WALLETS</label><div class="count-input"><button type="button" data-count="down" aria-label="Decrease count">−</button><input id="subwallet-count" inputmode="numeric" type="number" min="1" max="${MAX_SUBWALLETS}" value="${subwalletCount}"/><button type="button" data-count="up" aria-label="Increase count">+</button></div><button class="button secondary" type="submit">Update list</button></form>
+        <div class="control-separator"></div>
+        <div class="auto-lock-control"><label for="auto-lock">AUTO-LOCK</label><select id="auto-lock"><option value="1" ${autoLockMinutes === 1 ? 'selected' : ''}>1 minute</option><option value="5" ${autoLockMinutes === 5 ? 'selected' : ''}>5 minutes</option><option value="15" ${autoLockMinutes === 15 ? 'selected' : ''}>15 minutes</option><option value="30" ${autoLockMinutes === 30 ? 'selected' : ''}>30 minutes</option><option value="60" ${autoLockMinutes === 60 ? 'selected' : ''}>60 minutes</option></select></div>
+        <button class="button secondary refresh-button" id="refresh-balances" ${busy ? 'disabled' : ''}>${busy ? 'Checking…' : '↻ Refresh balances'}</button>
+      </section>
+      <section class="wallet-list card"><div class="list-heading"><div><span class="eyebrow">DERIVATION PATH</span><code>m/44'/60'/0'/0/i</code></div><span class="result-count">${walletRows.length} addresses</span></div>
+        <div class="wallet-rows">${rowsHtml}</div>
+      </section>
+      <section class="add-chain card"><button class="add-chain-toggle" id="toggle-chain">${showAddChain ? '− Hide add-chain form' : '+ Add chain'}</button>
+        ${showAddChain ? `<form id="add-chain-form" class="chain-form">
+          <div class="form-field"><label for="new-chain-name">Name</label><input id="new-chain-name" required maxlength="40" placeholder="My EVM chain" /></div>
+          <div class="form-field"><label for="new-chain-rpc">HTTPS RPC URL</label><input id="new-chain-rpc" required type="url" inputmode="url" placeholder="https://rpc.example" /></div>
+          <div class="form-grid"><div class="form-field"><label for="new-chain-id">Chain ID</label><input id="new-chain-id" required type="number" min="1" step="1" /></div><div class="form-field"><label for="new-chain-symbol">Symbol</label><input id="new-chain-symbol" required maxlength="12" placeholder="ETH" /></div></div>
+          <div class="form-field"><label for="new-chain-explorer">Explorer URL <span>optional</span></label><input id="new-chain-explorer" type="url" inputmode="url" placeholder="https://explorer.example" /></div>
+          <button class="button primary" type="submit" ${busy ? 'disabled' : ''}>${busy ? 'Checking RPC…' : 'Check and add chain'}</button>
+          <p class="microcopy">The RPC must report the same chain ID. RPC requests include public wallet addresses only. Avoid RPC URLs containing private API keys on shared devices.</p>
+        </form>` : ''}
+      </section>
+      <section class="privacy-strip"><span class="shield">⌑</span><p>The seed phrase is encrypted in local storage. Balance checks send public addresses to the selected RPC endpoint. This app has no signing, sending, minting, or sweeping functions.</p><button class="danger-link" data-action="delete">Delete wallet</button></section>
+      <p class="status ${statusKind}" data-status role="status">${escapeHtml(statusText)}</p>
+      <footer>FIELDKEY <span>PBKDF2 · AES-GCM · WEBCRYPTO</span></footer>
+    </main>`;
+
+  app!.querySelector('[data-action="lock"]')?.addEventListener('click', lockWallet);
+  app!.querySelector('[data-action="delete"]')?.addEventListener('click', deleteWallet);
+  app!.querySelector<HTMLSelectElement>('#chain-select')?.addEventListener('change', event => {
+    selectedChainId = Number((event.currentTarget as HTMLSelectElement).value);
+    try { localStorage.setItem('fieldkey.selected-chain.v1', String(selectedChainId)); } catch { /* Optional preference. */ }
+    balances.clear(); render(); void loadBalances();
+  });
+  app!.querySelector<HTMLFormElement>('#count-form')?.addEventListener('submit', event => {
+    event.preventDefault();
+    const next = Number(app!.querySelector<HTMLInputElement>('#subwallet-count')?.value);
+    if (!Number.isInteger(next) || next < 1 || next > MAX_SUBWALLETS) return setStatus(`Choose 1 to ${MAX_SUBWALLETS} sub-wallets.`, 'error');
+    subwalletCount = next;
+    try { localStorage.setItem(COUNT_KEY, String(next)); } catch { /* Optional preference. */ }
+    try { refreshDerivedRows(); balances.clear(); render(); void loadBalances(); }
+    catch (error) { setStatus(messageFor(error), 'error'); }
+  });
+  app!.querySelectorAll<HTMLButtonElement>('[data-count]').forEach(button => button.addEventListener('click', () => {
+    const field = app!.querySelector<HTMLInputElement>('#subwallet-count');
+    if (field) field.value = String(Math.max(1, Math.min(MAX_SUBWALLETS, Number(field.value) + (button.dataset.count === 'up' ? 1 : -1))));
+  }));
+  app!.querySelector<HTMLSelectElement>('#auto-lock')?.addEventListener('change', event => {
+    autoLockMinutes = Number((event.currentTarget as HTMLSelectElement).value);
+    try { localStorage.setItem(AUTOLOCK_KEY, String(autoLockMinutes)); } catch { /* Optional preference. */ }
+    armIdleTimer();
+  });
+  app!.querySelector('#refresh-balances')?.addEventListener('click', () => { void loadBalances(); });
+  app!.querySelector('#toggle-chain')?.addEventListener('click', () => { showAddChain = !showAddChain; render(); });
+  app!.querySelector<HTMLFormElement>('#add-chain-form')?.addEventListener('submit', event => { event.preventDefault(); void addChain(); });
+  app!.querySelectorAll<HTMLButtonElement>('[data-copy]').forEach(button => button.addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText(button.dataset.copy ?? ''); button.textContent = 'Copied'; window.setTimeout(() => { button.textContent = 'Copy'; }, 1200); }
+    catch { setStatus('Clipboard access is unavailable. You can select the address text to copy it.', 'error'); }
+  }));
+}
+
+let showAddChain = false;
+
+function isRateLimited(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && current; depth++) {
+    if (typeof current === 'object' && current !== null) {
+      const candidate = current as { status?: unknown; statusCode?: unknown; message?: unknown; cause?: unknown };
+      if (candidate.status === 429 || candidate.statusCode === 429) return true;
+      if (typeof candidate.message === 'string' && /429|rate.?limit|too many requests/i.test(candidate.message)) return true;
+      current = candidate.cause;
+    } else if (typeof current === 'string') return /429|rate.?limit|too many requests/i.test(current);
+    else break;
+  }
+  return false;
+}
+function pause(ms: number): Promise<void> { return new Promise(resolve => window.setTimeout(resolve, ms)); }
+
+async function readBalanceWithRetry(client: ReturnType<typeof createReadClient>, address: Address): Promise<BalanceRow> {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try { return { value: await client.getBalance({ address }) }; }
+    catch (error) {
+      const limited = isRateLimited(error);
+      if (!limited) return { error: 'rpc' };
+      if (attempt === 3) return { error: 'rate-limit' };
+      await pause(500 * 2 ** attempt);
+    }
+  }
+  return { error: 'rate-limit' };
+}
+
+async function loadBalances(): Promise<void> {
+  if (mode !== 'dashboard' || busy) return;
+  const currentRequest = ++balanceRequest;
+  const chain = activeChain();
+  const addresses = [...walletRows];
+  balances = new Map(addresses.map(row => [`${chain.id}:${row.address.toLowerCase()}`, { loading: true }]));
+  render();
+  const client = createReadClient(chain.rpcUrl);
+  for (let offset = 0; offset < addresses.length; offset += 5) {
+    const batch = addresses.slice(offset, offset + 5);
+    const results = await Promise.all(batch.map(row => readBalanceWithRetry(client, row.address)));
+    if (currentRequest !== balanceRequest || mode !== 'dashboard' || activeChain().id !== chain.id) return;
+    batch.forEach((row, index) => balances.set(`${chain.id}:${row.address.toLowerCase()}`, results[index]!));
+    render();
+  }
+  if ([...balances.values()].some(row => row.error === 'rate-limit')) setStatus('RPC rate limit reached. Some balances need another refresh or a different RPC.', 'error');
+  else if ([...balances.values()].some(row => row.error === 'rpc')) setStatus('Some balances could not be read from this RPC. Try again or use another endpoint.', 'error');
+  else setStatus(`Balances refreshed on ${chain.name}.`);
+}
+
+function validHttpsUrl(value: string, field: string, optional = false): string {
+  const input = value.trim();
+  if (!input && optional) return '';
+  let parsed: URL;
+  try { parsed = new URL(input); } catch { throw new Error(`${field} must be a valid HTTPS URL.`); }
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password) throw new Error(`${field} must use HTTPS and must not include URL-embedded credentials.`);
+  return parsed.toString();
+}
+
+async function addChain(): Promise<void> {
+  const name = app!.querySelector<HTMLInputElement>('#new-chain-name')?.value.trim() ?? '';
+  const rpcInput = app!.querySelector<HTMLInputElement>('#new-chain-rpc')?.value ?? '';
+  const chainId = Number(app!.querySelector<HTMLInputElement>('#new-chain-id')?.value);
+  const symbol = app!.querySelector<HTMLInputElement>('#new-chain-symbol')?.value.trim().toUpperCase() ?? '';
+  const explorerInput = app!.querySelector<HTMLInputElement>('#new-chain-explorer')?.value ?? '';
+  if (!name || !symbol || !Number.isSafeInteger(chainId) || chainId <= 0) return setStatus('Enter a name, symbol, and positive integer chain ID.', 'error');
+  let rpcUrl: string;
+  let explorerUrl: string;
+  try { rpcUrl = validHttpsUrl(rpcInput, 'RPC URL'); explorerUrl = validHttpsUrl(explorerInput, 'Explorer URL', true); }
+  catch (error) { return setStatus(messageFor(error), 'error'); }
+  if (chainList().some(chain => chain.id === chainId)) return setStatus('A chain with this ID is already in the list.', 'error');
+  busy = true; setStatus('Checking the RPC chain ID…'); render();
+  try {
+    const actualChainId = await getRpcChainId(rpcUrl);
+    if (actualChainId !== chainId) throw new Error(`RPC reports chain ID ${actualChainId}, not ${chainId}.`);
+    customChains = [...customChains, { id: chainId, name, rpcUrl, symbol, explorerUrl }];
+    localStorage.setItem(CHAINS_KEY, JSON.stringify(customChains));
+    selectedChainId = chainId;
+    localStorage.setItem('fieldkey.selected-chain.v1', String(chainId));
+    balances.clear();
+    showAddChain = false;
+    statusText = `Added ${name} after its RPC confirmed chain ID ${chainId}.`;
+    statusKind = 'info';
+  } catch (error) {
+    statusText = isRateLimited(error) ? 'The RPC rate-limited its chain ID check. Wait and try again.' : (error instanceof Error && error.message.startsWith('RPC reports chain ID') ? error.message : 'Could not verify that RPC. Check its HTTPS URL and CORS support.');
+    statusKind = 'error';
+  } finally { busy = false; }
+  render();
+  if (selectedChainId === chainId && chainList().some(chain => chain.id === chainId)) void loadBalances();
+}
+
+function bindGlobalSafetyHandlers(): void {
+  const activity = () => { if (mode === 'dashboard') armIdleTimer(); };
+  window.addEventListener('pointerdown', activity, { passive: true });
+  window.addEventListener('keydown', activity);
+  window.addEventListener('touchstart', activity, { passive: true });
+  document.addEventListener('visibilitychange', () => { if (document.hidden && mode === 'dashboard') lockWallet(); });
+  window.addEventListener('pagehide', () => {
+    if (mode === 'dashboard') {
+      wipePhraseBytes();
+      mode = 'unlock';
+    }
+  });
+  window.addEventListener('beforeunload', wipePhraseBytes);
+}
+
+bindGlobalSafetyHandlers();
+render();
+
+
+
+
