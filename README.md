@@ -1,31 +1,36 @@
-# Disperse — EVM gas distributor
+# Fieldkey — Stage 1 local EVM wallet vault
 
-A Vercel-ready, client-side web app for distributing native coin to a list of wallets in one batch transaction. It uses the connected browser wallet. No private keys or recipient lists are sent to a server.
+A static, mobile-first Vite + TypeScript + viem app. It creates or imports an English BIP-39 phrase, encrypts it in the browser, derives `m/44'/60'/0'/0/i` addresses (index 0 is the master; 1 through 200 are sub-wallets), and reads native balances from an RPC.
 
-## Local development
+Stage 1 is read-only after wallet setup. It contains no signing, sending, dispersing, minting, or sweeping feature. Signing and sending have separate interface-only modules for later stages.
 
-- Node.js 20+
+## Local behavior and security
+
+- The phrase is encrypted with WebCrypto PBKDF2-HMAC-SHA-256 (600,000 iterations, random 16-byte salt) and AES-256-GCM (random 12-byte IV, 128-bit tag).
+- Only the encrypted envelope is saved in `localStorage`. The password and plaintext phrase are not sent to a server, written to logs, or included in RPC requests.
+- The seed is held in page memory only while unlocked. Lock, inactivity auto-lock, and tab-background events clear the app's in-memory byte buffer on a best-effort basis. Browser JavaScript cannot promise physical memory erasure.
+- Balance checks send public addresses to the selected RPC. RPC operators can observe those addresses and your IP. Avoid provider API keys in RPC URLs on shared devices.
+- The Vercel CSP serves only same-origin scripts and styles and permits HTTPS connections for RPC reads and user-entered RPCs. No analytics, external fonts, images, frames, or third-party scripts are used.
+- Use a long, unique vault password and keep the displayed seed phrase offline. Deleting the encrypted browser copy cannot recover a lost phrase.
+
+## Network presets
+
+- Ethereum — chain ID `1`, native symbol `ETH`, RPC `https://ethereum-rpc.publicnode.com`, explorer `https://etherscan.io`. PublicNode documents this endpoint and identifies chain ID 1.
+- Robinhood Chain — chain ID `4663`, native symbol `ETH`, RPC `https://rpc.mainnet.chain.robinhood.com/`, explorer `https://robinhoodchain.blockscout.com`.
+- Ink — chain ID `57073`, native symbol `ETH`, RPC `https://rpc-gel.inkonchain.com`, explorer `https://explorer.inkonchain.com`.
+
+Robinhood settings are from its [network connection docs](https://docs.robinhood.com/chain/connecting/); Ink settings are from its [network information docs](https://docs.inkonchain.com/general/network-information); Ethereum's RPC is from [PublicNode's Ethereum endpoint docs](https://ethereum.publicnode.com/). I also queried each RPC's `eth_chainId`; all three returned the expected ID. Public endpoints may rate-limit requests. Balance refresh uses small batches and exponential retries.
+
+## Development
+
+- Node.js 22.12+ (or 20.19+)
 - `npm install`
 - `npm run dev`
+- `npm test`
+- `npm run build`
 
-The app asks the connected wallet to deploy `NativeDisperser` once on each chain where you want to use it. The deployed address is saved in that browser's local storage by chain ID. Each distribution is one contract call and one wallet confirmation. Native coin has no ERC-20-style allowance; the batch transaction itself carries the total value.
+## Host over HTTPS
 
-## Use
+Vercel: push the project branch to a Git repository, import the repository in Vercel, choose Vite, set build command to `npm run build`, and output directory to `dist`. No environment variables are needed. Vercel provides HTTPS for the deployment URL. The `vercel.json` file sets the CSP and security headers.
 
-1. Connect an EVM wallet and select the target network in the wallet.
-2. Deploy the disperser on that network, or enter a contract address already deployed there.
-3. Paste up to 200 recipient addresses, one per line (a CSV with `address` header also works).
-4. Enter the native coin amount for each wallet and review the total.
-5. Click **Review & disperse** and confirm the single batch transaction in the wallet.
-
-All transfers succeed together or the transaction reverts. The contract rejects zero addresses and incorrect totals and keeps no funds. Each chain deployment is separate. Recipient lists and saved contract addresses are stored only in local browser memory/storage.
-
-## Vercel
-
-This is a static Vite app. Push the project to a Git repository connected to Vercel, import that repository, and use the detected Vite settings (build command `npm run build`, output directory `dist`). No Vercel environment variables are required. The frontend compiles the Solidity contract during the build.
-
-## Scope and chain limits
-
-Any EVM network supported by the connected wallet can be selected. Batch size is capped at 200; actual gas limits vary by chain. The app estimates gas before asking the wallet to send. A contract deployment transaction is needed once on each chain. Each later batch uses one wallet confirmation.
-
-Review the contract and test on a testnet with small amounts before using a production network. The included contract is a minimal convenience contract and has not had an independent security audit.
+For another static host, publish the contents of `dist/` and configure equivalent response headers from `vercel.json`. WebCrypto requires a secure context (HTTPS, or localhost during development).
