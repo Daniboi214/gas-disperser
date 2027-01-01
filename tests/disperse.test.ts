@@ -59,6 +59,10 @@ describe('batching and retry protection', () => {
     const records = [{ id: 'retrieve-1', kind: 'retrieve' as const, chainId: 46630, from: '0xsub', hash: '0xhash', status: 'pending' as const, recipients: ['0xmaster'], createdAt: 1 }];
     expect(hasUnresolvedSend(records, 46630, '0xSUB', ['0xMaster'])).toBe(true);
   });
+  it('keeps an unknown transaction blocked and never treats it as a retry candidate', () => {
+    const records = [{ id: 'unknown-1', chainId: 46630, from: '0xsub', status: 'unknown' as const, recipients: ['0xmaster'], createdAt: 2 }];
+    expect(hasUnresolvedSend(records, 46630, '0xsub', ['0xmaster'])).toBe(true);
+  });
 });
 
 describe('retrieve planning and independent workers', () => {

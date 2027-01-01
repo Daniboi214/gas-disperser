@@ -1,5 +1,5 @@
 import { formatEther, parseEther, type Address } from 'viem';
-import { createReadClient, getRpcChainId } from './chain/readOnly';
+import { assertRpcChainId, createReadClient, getRpcChainId, isRpcTimeoutError } from './chain/readOnly';
 import { MULTICALL3_ADDRESS, multicallIdentityAbi, isSupportedMulticallChain, isVerifiedMulticallCode, calculateAmounts, encodeBatch, enforceLimits, selectRange, splitBatches, type Transfer } from './operations/disperse';
 import { estimateBatchFee, estimateTransactionFee } from './operations/fees';
 import { createLocalSigner } from './operations/signing';
@@ -12,7 +12,7 @@ import { deriveWalletAddresses, isValidMnemonic, MAX_SUBWALLETS, normalizeMnemon
 import './style.css';
 
 type ChainConfig = { id: number; name: string; rpcUrl: string; symbol: string; explorerUrl: string; preset?: boolean };
-type BalanceRow = { value?: bigint; error?: 'rate-limit' | 'rpc'; loading?: boolean };
+type BalanceRow = { value?: bigint; error?: 'rate-limit' | 'rpc' | 'timeout'; loading?: boolean };
 type Mode = 'welcome' | 'setup' | 'unlock' | 'dashboard';
 type DashboardTab = 'wallets' | 'gas' | 'mint' | 'nfts' | 'sell';
 type RetrieveRow = { index: number; address: Address; balance: bigint; estimatedFee: bigint; buffer: bigint; amount: bigint; skippedReason?: string; gas?: bigint; maxFeePerGas?: bigint; priorityFee?: bigint };
@@ -26,6 +26,7 @@ const PRESETS: ChainConfig[] = [
   { id: 46630, name: 'Robinhood Chain Testnet', rpcUrl: 'https://rpc.testnet.chain.robinhood.com', symbol: 'ETH', explorerUrl: 'https://explorer.testnet.chain.robinhood.com', preset: true },
 ];
 const CHAINS_KEY = 'fieldkey.chains.v1';
+const PRESET_RPC_OVERRIDES_KEY = 'fieldkey.preset-rpc-overrides.v1';
 const COUNT_KEY = 'fieldkey.subwallet-count.v1';
 const AUTOLOCK_KEY = 'fieldkey.auto-lock-minutes.v1';
 const app = document.querySelector<HTMLDivElement>('#app');
@@ -39,6 +40,7 @@ let walletRows: WalletAddress[] = [];
 let subwalletCount = readNumber(COUNT_KEY, 20, 1, MAX_SUBWALLETS);
 let selectedChainId = readNumber('fieldkey.selected-chain.v1', 1, 1, Number.MAX_SAFE_INTEGER);
 let autoLockMinutes = readNumber(AUTOLOCK_KEY, 5, 1, 60);
+let presetRpcOverrides = readPresetRpcOverrides();
 let customChains = readCustomChains();
 let balances = new Map<string, BalanceRow>();
 let balanceRequest = 0;
@@ -46,10 +48,11 @@ let busy = false;
 let statusText = '';
 let statusKind: 'info' | 'error' = 'info';
 let idleTimer = 0;
-let dispersePreview: { transfers: Transfer[]; batches: ReturnType<typeof encodeBatch>[]; total: bigint; fees: bigint; masterAfter: bigint; feesByBatch: Awaited<ReturnType<typeof estimateBatchFee>>[] } | null = null;
+let dispersePreview: { chainId: number; rpcUrl: string; transfers: Transfer[]; batches: ReturnType<typeof encodeBatch>[]; total: bigint; fees: bigint; masterAfter: bigint; feesByBatch: Awaited<ReturnType<typeof estimateBatchFee>>[] } | null = null;
 let disperseBusy = false;
 let activeTab: DashboardTab = 'wallets';
 let retrievePreview: RetrieveRow[] | null = null;
+let retrievePreviewContext: { chainId: number; rpcUrl: string } | null = null;
 let retrieveBusy = false;
 let retrieveAll = true;
 let retrieveResults: { index: number; address: Address; status: string; hash?: string; message?: string }[] = [];
@@ -62,7 +65,7 @@ function readNumber(key: string, fallback: number, min: number, max: number): nu
   return Number.isInteger(value) && value >= min && value <= max ? value : fallback;
 }
 function hasVault(): boolean { return Boolean(storageGet(VAULT_STORAGE_KEY)); }
-function chainList(): ChainConfig[] { return [...PRESETS, ...customChains]; }
+function chainList(): ChainConfig[] { return [...PRESETS.map(chain => ({ ...chain, rpcUrl: presetRpcOverrides[chain.id] ?? chain.rpcUrl })), ...customChains]; }
 function activeChain(): ChainConfig { return chainList().find(chain => chain.id === selectedChainId) ?? PRESETS[0]!; }
 function escapeHtml(value: string): string {
   return value.replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]!);
@@ -77,8 +80,23 @@ function setStatus(message: string, kind: 'info' | 'error' = 'info'): void {
   }
 }
 function messageFor(error: unknown): string {
+  if (isRpcTimeoutError(error)) return 'RPC timed out, try again.';
   if (error instanceof Error) return error.message;
   return 'Something went wrong. Please try again.';
+}
+
+function readPresetRpcOverrides(): Record<number, string> {
+  try {
+    const raw: unknown = JSON.parse(storageGet(PRESET_RPC_OVERRIDES_KEY) ?? '{}');
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+    const result: Record<number, string> = {};
+    for (const [key, value] of Object.entries(raw)) {
+      const id = Number(key);
+      if (!Number.isSafeInteger(id) || typeof value !== 'string') continue;
+      try { result[id] = validHttpsUrl(value, 'RPC URL'); } catch { /* Ignore invalid stored overrides. */ }
+    }
+    return result;
+  } catch { return {}; }
 }
 function wipePhraseBytes(): void {
   unlockedPhraseBytes?.fill(0);
@@ -290,6 +308,7 @@ function renderDashboard(): void {
     const result = balances.get(key);
     const amount = result?.value !== undefined ? `${escapeHtml(formatEther(result.value))} <small>${escapeHtml(chain.symbol)}</small>`
       : result?.error === 'rate-limit' ? '<span class="balance-error">Rate limited</span>'
+      : result?.error === 'timeout' ? '<span class="balance-error">RPC timeout</span>'
       : result?.error === 'rpc' ? '<span class="balance-error">RPC unavailable</span>'
       : result?.loading ? '<span class="skeleton">Loading</span>' : `<span class="muted">— ${escapeHtml(chain.symbol)}</span>`;
     return `<article class="wallet-row">
@@ -303,7 +322,7 @@ function renderDashboard(): void {
   app!.innerHTML = `
     <main class="page dashboard">
       <header class="dash-header"><a class="brand" href="#"><span class="brand-icon">F</span><span>FIELDKEY</span><span class="local-pill">LOCAL ONLY</span></a><div class="header-actions"><span class="lock-indicator"><i></i>UNLOCKED</span><button class="button small secondary" data-action="lock">Lock now</button></div></header>
-      <section class="dash-intro"><div><p class="eyebrow">STAGE 3 · LOCAL WALLET TOOLS</p><h1>Your wallet<br><em>family.</em></h1><p class="lede">Keys remain on this device. Choose a tool below.</p></div><div class="chain-card"><label for="chain-select">NETWORK</label><select id="chain-select">${optionHtml}</select><p>RPC · ${escapeHtml(rpcHost)}</p>${explorerHref ? `<a class="explorer-link" href="${explorerHref}" target="_blank" rel="noreferrer">Open explorer ↗</a>` : ''}</div></section>
+      <section class="dash-intro"><div><p class="eyebrow">STAGE 3 · LOCAL WALLET TOOLS</p><h1>Your wallet<br><em>family.</em></h1><p class="lede">Keys remain on this device. Choose a tool below.</p></div><div class="chain-card"><label for="chain-select">NETWORK</label><select id="chain-select" ${disperseBusy || retrieveBusy || busy ? 'disabled' : ''}>${optionHtml}</select><p>RPC · ${escapeHtml(rpcHost)}</p>${explorerHref ? `<a class="explorer-link" href="${explorerHref}" target="_blank" rel="noreferrer">Open explorer ↗</a>` : ''}</div></section>
       <section class="controls card">
         <form id="count-form" class="count-control"><label for="subwallet-count">SUB-WALLETS</label><div class="count-input"><button type="button" data-count="down" aria-label="Decrease count">−</button><input id="subwallet-count" inputmode="numeric" type="number" min="1" max="${MAX_SUBWALLETS}" value="${subwalletCount}"/><button type="button" data-count="up" aria-label="Increase count">+</button></div><button class="button secondary" type="submit">Update list</button></form>
         <div class="control-separator"></div>
@@ -347,6 +366,7 @@ function renderDashboard(): void {
       </div>
       ${(['mint', 'nfts', 'sell'] as DashboardTab[]).map(tab => `<section class="coming-card card" data-tab-panel="${tab}" ${activeTab !== tab ? 'hidden' : ''}><p class="eyebrow">${tab.toUpperCase()}</p><h2>Coming soon</h2><p class="microcopy">This section will be added in a later stage.</p></section>`).join('')}
       <section class="add-chain card" ${activeTab !== 'wallets' ? 'hidden' : ''}><button class="add-chain-toggle" id="toggle-chain">${showAddChain ? '− Hide add-chain form' : '+ Add chain'}</button>
+        ${chain.preset ? `<div class="preset-rpc"><h3>Preset RPC endpoint</h3><p class="microcopy">Use a provider URL you trust. It is saved in this browser's local storage and is not encrypted. The chain ID and Multicall3 runtime hash are checked again before dispersal.</p><form id="preset-rpc-form" class="chain-form"><div class="form-field"><label for="preset-rpc-url">RPC URL for ${escapeHtml(chain.name)}</label><input id="preset-rpc-url" type="url" inputmode="url" value="${escapeHtml(chain.rpcUrl)}" required></div><button class="button secondary" type="submit" ${busy ? 'disabled' : ''}>${busy ? 'Checking RPC…' : 'Verify and save RPC'}</button>${presetRpcOverrides[chain.id] ? '<button class="button secondary" id="reset-preset-rpc" type="button">Use preset default</button>' : ''}</form></div>` : ''}
         ${showAddChain ? `<form id="add-chain-form" class="chain-form">
           <div class="form-field"><label for="new-chain-name">Name</label><input id="new-chain-name" required maxlength="40" placeholder="My EVM chain" /></div>
           <div class="form-field"><label for="new-chain-rpc">HTTPS RPC URL</label><input id="new-chain-rpc" required type="url" inputmode="url" placeholder="https://rpc.example" /></div>
@@ -365,6 +385,7 @@ function renderDashboard(): void {
   app!.querySelector('[data-action="delete"]')?.addEventListener('click', deleteWallet);
   app!.querySelector<HTMLSelectElement>('#chain-select')?.addEventListener('change', event => {
     selectedChainId = Number((event.currentTarget as HTMLSelectElement).value);
+    dispersePreview = null; retrievePreview = null; retrievePreviewContext = null;
     try { localStorage.setItem('fieldkey.selected-chain.v1', String(selectedChainId)); } catch { /* Optional preference. */ }
     balances.clear(); render(); void loadBalances();
   });
@@ -400,6 +421,13 @@ function renderDashboard(): void {
   }));
   app!.querySelector('#toggle-chain')?.addEventListener('click', () => { showAddChain = !showAddChain; render(); });
   app!.querySelector<HTMLFormElement>('#add-chain-form')?.addEventListener('submit', event => { event.preventDefault(); void addChain(); });
+  app!.querySelector<HTMLFormElement>('#preset-rpc-form')?.addEventListener('submit', event => { event.preventDefault(); void savePresetRpc(); });
+  app!.querySelector<HTMLButtonElement>('#reset-preset-rpc')?.addEventListener('click', () => {
+    delete presetRpcOverrides[chain.id];
+    dispersePreview = null; retrievePreview = null; retrievePreviewContext = null;
+    try { localStorage.setItem(PRESET_RPC_OVERRIDES_KEY, JSON.stringify(presetRpcOverrides)); } catch { setStatus('Could not save the RPC setting in this browser.', 'error'); }
+    balances.clear(); render(); void loadBalances();
+  });
   app!.querySelectorAll<HTMLButtonElement>('[data-copy]').forEach(button => button.addEventListener('click', async () => {
     try { await navigator.clipboard.writeText(button.dataset.copy ?? ''); button.textContent = 'Copied'; window.setTimeout(() => { button.textContent = 'Copy'; }, 1200); }
     catch { setStatus('Clipboard access is unavailable. You can select the address text to copy it.', 'error'); }
@@ -476,8 +504,9 @@ async function prepareRetrieve(): Promise<void> {
     });
     rows = settled.map((result, index) => result.status === 'fulfilled' ? result.value : ({ index: selected[index]!.index, address: selected[index]!.address, balance: 0n, estimatedFee: 0n, buffer: 0n, amount: 0n, skippedReason: messageFor(result.reason) }));
     retrievePreview = rows;
+    retrievePreviewContext = { chainId: chain.id, rpcUrl: chain.rpcUrl };
     setStatus(`Retrieve preview ready: ${rows.filter(row => !row.skippedReason && row.amount > 0n).length} eligible, ${rows.filter(row => row.skippedReason).length} skipped.`);
-  } catch (error) { retrievePreview = null; setStatus(messageFor(error), 'error'); }
+  } catch (error) { retrievePreview = null; retrievePreviewContext = null; setStatus(messageFor(error), 'error'); }
   finally { retrieveBusy = false; render(); }
 }
 
@@ -486,6 +515,7 @@ async function confirmRetrieve(): Promise<void> {
   const selected = retrievePreview.filter(row => !row.skippedReason && row.amount > 0n);
   if (!selected.length) return setStatus('No wallets have enough ETH to retrieve.', 'error');
   const chain = activeChain();
+  if (!retrievePreviewContext || retrievePreviewContext.chainId !== chain.id || retrievePreviewContext.rpcUrl !== chain.rpcUrl) return setStatus('Network or RPC changed. Prepare a fresh retrieve preview.', 'error');
   const client = createReadClient(chain.rpcUrl);
   const master = walletRows[0]!.address;
   let phrase = '';
@@ -493,6 +523,7 @@ async function confirmRetrieve(): Promise<void> {
   catch { return setStatus('Wallet is locked. Unlock and prepare a new retrieve preview.', 'error'); }
   retrieveBusy = true; render();
   try {
+    assertRpcChainId(chain.id, await getRpcChainId(chain.rpcUrl));
     const results = await mapWithConcurrency(selected, 3, async row => {
       const record: DisperseRecord = { id: `retrieve-${chain.id}-${Date.now()}-${row.index}-${crypto.randomUUID()}`, kind: 'retrieve', chainId: chain.id, from: row.address, recipients: [master.toLowerCase()], status: 'preparing', createdAt: Date.now() };
       let sendStarted = false;
@@ -524,7 +555,9 @@ async function confirmRetrieve(): Promise<void> {
     const failed = retrieveResults.length - succeeded;
     setStatus(`Retrieve complete: ${succeeded} submitted, ${failed} failed or uncertain.`, failed ? 'error' : 'info');
     retrievePreview = null;
-  } finally { phrase = ''; retrieveBusy = false; render(); }
+    retrievePreviewContext = null;
+  } catch (error) { setStatus(messageFor(error), 'error'); }
+  finally { phrase = ''; retrieveBusy = false; render(); }
 }
 
 async function prepareDisperse(): Promise<void> {
@@ -566,7 +599,7 @@ async function prepareDisperse(): Promise<void> {
     enforceLimits(total, fees, maxTotal, maxFee);
     const masterBalance = await client.getBalance({ address: walletRows[0]!.address });
     if (masterBalance < total + fees) throw new Error('Master balance is too low for the transfer amount plus estimated fees.');
-    dispersePreview = { transfers, batches: encoded, total, fees, masterAfter: masterBalance - total - fees, feesByBatch: feeRows };
+    dispersePreview = { chainId: chain.id, rpcUrl: chain.rpcUrl, transfers, batches: encoded, total, fees, masterAfter: masterBalance - total - fees, feesByBatch: feeRows };
     setStatus(`Preview ready. ${transfers.length} wallet(s) across ${encoded.length} batch(es) passed simulation.`);
   } catch (error) { dispersePreview = null; setStatus(messageFor(error), 'error'); }
   render();
@@ -585,6 +618,7 @@ async function confirmDisperse(): Promise<void> {
   if (!dispersePreview || disperseBusy || app!.querySelector<HTMLInputElement>('#disperse-confirm-text')?.value.trim() !== 'SEND') return setStatus('Type SEND exactly to confirm the transfer.', 'error');
   const chain = activeChain();
   const preview = dispersePreview;
+  if (preview.chainId !== chain.id || preview.rpcUrl !== chain.rpcUrl) return setStatus('Network or RPC changed. Prepare a fresh disperse preview.', 'error');
   const client = createReadClient(chain.rpcUrl);
   const from = walletRows[0]!.address;
   if (hasUnresolvedSend(readHistory(localStorage), chain.id, from, preview.transfers.map(row => row.address))) return setStatus('A matching send is already pending or uncertain.', 'error');
@@ -594,6 +628,11 @@ async function confirmDisperse(): Promise<void> {
   try { phrase = phraseFromMemory(); }
   catch { disperseBusy = false; render(); return setStatus('Wallet is locked. Unlock and prepare a new preview.', 'error'); }
   try {
+    assertRpcChainId(chain.id, await getRpcChainId(chain.rpcUrl));
+    const code = await client.getBytecode({ address: MULTICALL3_ADDRESS });
+    if (!isVerifiedMulticallCode(code)) throw new Error('Multicall3 runtime code check failed. Sending is blocked.');
+    const deployedChainId = await client.readContract({ address: MULTICALL3_ADDRESS, abi: multicallIdentityAbi, functionName: 'getChainId' });
+    assertRpcChainId(chain.id, Number(deployedChainId));
     const signer = createLocalSigner(phrase, chain.id, chain.rpcUrl);
     if (signer.address.toLowerCase() !== from.toLowerCase()) throw new Error('Derived master address does not match the displayed master wallet.');
     for (let index = 0; index < preview.batches.length; index++) {
@@ -615,6 +654,7 @@ async function confirmDisperse(): Promise<void> {
       }
     }
     dispersePreview = null;
+    retrievePreview = null; retrievePreviewContext = null;
     setStatus('All batches were submitted. Pending transaction hashes are saved on this device.');
   } catch (error) { setStatus(messageFor(error), 'error'); }
   finally { phrase = ''; disperseBusy = false; render(); }
@@ -640,6 +680,7 @@ async function readBalanceWithRetry(client: ReturnType<typeof createReadClient>,
     try { return { value: await client.getBalance({ address }) }; }
     catch (error) {
       const limited = isRateLimited(error);
+      if (isRpcTimeoutError(error)) return { error: 'timeout' };
       if (!limited) return { error: 'rpc' };
       if (attempt === 3) return { error: 'rate-limit' };
       await pause(500 * 2 ** attempt);
@@ -663,7 +704,8 @@ async function loadBalances(): Promise<void> {
     batch.forEach((row, index) => balances.set(`${chain.id}:${row.address.toLowerCase()}`, results[index]!));
     render();
   }
-  if ([...balances.values()].some(row => row.error === 'rate-limit')) setStatus('RPC rate limit reached. Some balances need another refresh or a different RPC.', 'error');
+  if ([...balances.values()].some(row => row.error === 'timeout')) setStatus('RPC timed out, try again.', 'error');
+  else if ([...balances.values()].some(row => row.error === 'rate-limit')) setStatus('RPC rate limit reached. Some balances need another refresh or a different RPC.', 'error');
   else if ([...balances.values()].some(row => row.error === 'rpc')) setStatus('Some balances could not be read from this RPC. Try again or use another endpoint.', 'error');
   else setStatus(`Balances refreshed on ${chain.name}.`);
 }
@@ -675,6 +717,31 @@ function validHttpsUrl(value: string, field: string, optional = false): string {
   try { parsed = new URL(input); } catch { throw new Error(`${field} must be a valid HTTPS URL.`); }
   if (parsed.protocol !== 'https:' || parsed.username || parsed.password) throw new Error(`${field} must use HTTPS and must not include URL-embedded credentials.`);
   return parsed.toString();
+}
+
+async function savePresetRpc(): Promise<void> {
+  const chain = activeChain();
+  if (!chain.preset) return setStatus('Select a preset chain before changing its RPC.', 'error');
+  let rpcUrl: string;
+  try { rpcUrl = validHttpsUrl(app!.querySelector<HTMLInputElement>('#preset-rpc-url')?.value ?? '', 'RPC URL'); }
+  catch (error) { return setStatus(messageFor(error), 'error'); }
+  busy = true; setStatus('Checking RPC chain ID…'); render();
+  try {
+    const actualChainId = await getRpcChainId(rpcUrl);
+    assertRpcChainId(chain.id, actualChainId);
+    const updated = { ...presetRpcOverrides, [chain.id]: rpcUrl };
+    localStorage.setItem(PRESET_RPC_OVERRIDES_KEY, JSON.stringify(updated));
+    presetRpcOverrides = updated;
+    dispersePreview = null; retrievePreview = null; retrievePreviewContext = null;
+    balances.clear();
+    statusText = `Saved and verified the RPC for ${chain.name} on this device.`;
+    statusKind = 'info';
+  } catch (error) {
+    statusText = messageFor(error);
+    statusKind = 'error';
+  } finally { busy = false; }
+  render();
+  if (activeChain().id === chain.id && presetRpcOverrides[chain.id] === rpcUrl) void loadBalances();
 }
 
 async function addChain(): Promise<void> {
@@ -692,7 +759,7 @@ async function addChain(): Promise<void> {
   busy = true; setStatus('Checking the RPC chain ID…'); render();
   try {
     const actualChainId = await getRpcChainId(rpcUrl);
-    if (actualChainId !== chainId) throw new Error(`RPC reports chain ID ${actualChainId}, not ${chainId}.`);
+    assertRpcChainId(chainId, actualChainId);
     customChains = [...customChains, { id: chainId, name, rpcUrl, symbol, explorerUrl }];
     localStorage.setItem(CHAINS_KEY, JSON.stringify(customChains));
     selectedChainId = chainId;
@@ -702,7 +769,7 @@ async function addChain(): Promise<void> {
     statusText = `Added ${name} after its RPC confirmed chain ID ${chainId}.`;
     statusKind = 'info';
   } catch (error) {
-    statusText = isRateLimited(error) ? 'The RPC rate-limited its chain ID check. Wait and try again.' : (error instanceof Error && error.message.startsWith('RPC reports chain ID') ? error.message : 'Could not verify that RPC. Check its HTTPS URL and CORS support.');
+    statusText = isRpcTimeoutError(error) ? 'RPC timed out, try again.' : isRateLimited(error) ? 'The RPC rate-limited its chain ID check. Wait and try again.' : (error instanceof Error && error.message.startsWith('RPC reports chain ID') ? error.message : 'Could not verify that RPC. Check its HTTPS URL and CORS support.');
     statusKind = 'error';
   } finally { busy = false; }
   render();

@@ -10,6 +10,10 @@ The app checks RPC chain ID, non-empty bytecode and its pinned runtime hash at t
 
 ## Local behavior and security
 
+- Preset RPCs can be overridden with an HTTPS endpoint that confirms the preset chain ID. Overrides are stored in localStorage on this device and are not encrypted.
+- Read-only RPC calls use a 20-second timeout and two retries with exponential backoff. Timeouts show “RPC timed out, try again.”
+- No automatic endpoint failover is configured. Robinhood's official alternate provider URLs require each user's own provider account/API key; users can enter and verify their own endpoint.
+
 - The phrase is encrypted with WebCrypto PBKDF2-HMAC-SHA-256 (600,000 iterations, random 16-byte salt) and AES-256-GCM (random 12-byte IV, 128-bit tag).
 - Only the encrypted envelope is saved in `localStorage`. The password and plaintext phrase are not sent to a server, written to logs, or included in RPC requests.
 - The seed is held in page memory only while unlocked. Lock, inactivity auto-lock, and tab-background events clear the app's in-memory byte buffer on a best-effort basis. Browser JavaScript cannot promise physical memory erasure.
